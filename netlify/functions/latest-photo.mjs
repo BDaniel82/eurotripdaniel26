@@ -25,16 +25,21 @@ async function listPhotos(full = false) {
   if (r0.requireAppleLogin || !acc?.token || !acc?.databasePartition) throw new Error('album not public');
   const base = `${String(acc.databasePartition).replace(/\/$/, '')}/database/1/com.apple.photos.cloud/production/shared`;
   const q2 = new URLSearchParams({ remapEnums: 'true', getCurrentSyncToken: 'true', sharing_url_key: TOKEN, publicAccessAuthToken: acc.token });
-  const recs = []; let sync;
-  for (let i = 0; i < 25; i++) {
-    const zone = { zoneID: r0.zoneID, resultsLimit: 200 };
-    if (!full) zone.desiredKeys = KEYS;
-    if (sync) zone.syncToken = sync;
-    const z = (await post(`${base}/changes/zone?${q2}`, { zones: [zone] }, 'zone')).data?.zones?.[0];
-    if (!z || z.serverErrorCode) throw new Error(`zone: ${z?.serverErrorCode || 'no zone'}`);
-    recs.push(...(z.records || []));
-    if (!z.moreComing || !z.syncToken) break;
-    sync = z.syncToken;
+  const qurl = `${base}/records/query?${new URLSearchParams({ remapEnums: 'true', sharing_url_key: TOKEN, publicAccessAuthToken: acc.token })}`;
+  const recs = []; let rank = 0;
+  for (let page = 0; page < 60; page++) {
+    const d = (await post(qurl, { query: { recordType: 'CPLAssetAndMasterByAssetDateWithoutHiddenOrDeleted', filterBy: [
+      { fieldName: 'startRank', comparator: 'EQUALS', fieldValue: { type: 'INT64', value: rank } },
+      { fieldName: 'direction', comparator: 'EQUALS', fieldValue: { type: 'STRING', value: 'ASCENDING' } }] },
+      resultsLimit: 100, zoneID: r0.zoneID }, 'query')).data;
+    if (!d || d.serverErrorCode) throw new Error(`query: ${d?.serverErrorCode || 'no data'} ${d?.reason || ''}`);
+    const pr = d.records || []; recs.push(...pr);
+    const n = pr.filter(r => r.recordType === 'CPLAsset').length;
+    if (!n) break; rank += n;
+  }
+  if (full) {
+    const ch = (await post(`${base}/changes/zone?${q2}`, { zones: [{ zoneID: r0.zoneID, resultsLimit: 200 }] }, 'zone')).data?.zones?.[0];
+    LOG.push({ changeTypes: (ch?.records || []).map(r => r.recordType + ':' + Object.keys(r.fields || {}).filter(k => !/Res$|Enc$/.test(k)).join('|').slice(0, 200)) });
   }
   const assetByMaster = new Map();
   for (const r of recs) if (r.recordType === 'CPLAsset' && !r.deleted) {
@@ -47,15 +52,15 @@ async function listPhotos(full = false) {
     const f = r.fields || {}, af = assetByMaster.get(r.recordName)?.fields || {};
     Object.keys(af).forEach(k => assetKeys.add(k));
     if (af.isHidden?.value) continue;
-    const res = { med: f.resJPEGMedRes?.value || f.resJPEGFullRes?.value || f.resJPEGThumbRes?.value,
-                  thumb: f.resJPEGThumbRes?.value || f.resJPEGMedRes?.value };
+    const res = { med: af.resJPEGMedRes?.value || f.resJPEGMedRes?.value || f.resJPEGFullRes?.value || f.resJPEGThumbRes?.value,
+                  thumb: af.resJPEGThumbRes?.value || f.resJPEGThumbRes?.value || f.resJPEGMedRes?.value };
     if (!res.med?.downloadURL) continue;
     const cap = [dec(af.captionEnc?.value), dec(af.titleEnc?.value), dec(af.extendedDescEnc?.value)].filter(Boolean).join(' ');
     items.push({ id: r.recordName, taken: Number(af.assetDate?.value || f.originalCreationDate?.value || 0), added: Number(af.addedDate?.value || r.created?.timestamp || 0),
       cap, url: { med: String(res.med.downloadURL).replace('${f}', 'photo.jpg'), thumb: String((res.thumb || res.med).downloadURL).replace('${f}', 'photo.jpg') } });
   }
-  LOG.push({ records: recs.length, photos: items.length, zone: r0.zoneID });
-  if (full) LOG.push({ recs: recs.map(r => ({ t: r.recordType, n: String(r.recordName).slice(0, 8), del: r.deleted || undefined,
+  LOG.push({ records: recs.length, photos: items.length, types: [...new Set(recs.map(r => r.recordType))] });
+  if (full) LOG.push({ recs: recs.filter(r => !/^CPL(Asset|Master)$/.test(r.recordType)).map(r => ({ t: r.recordType, n: String(r.recordName).slice(0, 8), del: r.deleted || undefined,
     created: r.created && { ts: r.created.timestamp, by: String(r.created.userRecordName || '').slice(0, 10) },
     keys: Object.keys(r.fields || {}).join(','),
     small: Object.fromEntries(Object.entries(r.fields || {}).filter(([k]) => !/Res$|Enc$|Data$/.test(k)).map(([k, v]) => [k, JSON.stringify(v.value).slice(0, 120)])) })) });
