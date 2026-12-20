@@ -4,7 +4,7 @@
 const TOKEN = '04ejK5x4cKS_QvQGGRr6PKs2Q';
 const CK = 'https://ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production';
 const KEYS = ['itemType', 'resJPEGMedRes', 'resJPEGMedWidth', 'resJPEGThumbRes', 'resJPEGThumbWidth',
-  'resJPEGFullRes', 'resJPEGFullWidth', 'masterRef', 'addedDate', 'assetDate', 'isHidden'];
+  'resJPEGFullRes', 'resJPEGFullWidth', 'masterRef', 'addedDate', 'assetDate', 'isHidden', 'captionEnc', 'titleEnc', 'extendedDescEnc'];
 const LOG = [];
 
 async function post(url, body, label) {
@@ -15,7 +15,7 @@ async function post(url, body, label) {
   return { status: r.status, data };
 }
 
-async function latestPhotoUrl() {
+async function listPhotos() {
   const q1 = new URLSearchParams({ remapEnums: 'true', getCurrentSyncToken: 'true', sharing_url_key: TOKEN });
   const res = await post(`${CK}/public/records/resolve?${q1}`, { shortGUIDs: [{ value: TOKEN }] }, 'resolve');
   const r0 = res.data?.results?.[0];
@@ -39,38 +39,50 @@ async function latestPhotoUrl() {
   for (const r of recs) if (r.recordType === 'CPLAsset' && !r.deleted) {
     const m = r.fields?.masterRef?.value?.recordName; if (m) assetByMaster.set(m, r);
   }
-  const items = [];
+  const dec = v => { if (!v) return ''; try { return Buffer.from(String(v), 'base64').toString('utf8'); } catch { return ''; } };
+  const items = []; const assetKeys = new Set();
   for (const r of recs) {
     if (r.recordType !== 'CPLMaster' || r.deleted) continue;
-    const f = r.fields || {}, a = assetByMaster.get(r.recordName)?.fields || {};
-    if (a.isHidden?.value) continue;
-    const res = f.resJPEGMedRes?.value || f.resJPEGThumbRes?.value || f.resJPEGFullRes?.value;
-    if (!res?.downloadURL) continue;
-    const t = Number(a.addedDate?.value || a.assetDate?.value || r.created?.timestamp || 0);
-    items.push({ t, url: String(res.downloadURL).replace('${f}', 'photo.jpg') });
+    const f = r.fields || {}, af = assetByMaster.get(r.recordName)?.fields || {};
+    Object.keys(af).forEach(k => assetKeys.add(k));
+    if (af.isHidden?.value) continue;
+    const res = { med: f.resJPEGMedRes?.value || f.resJPEGFullRes?.value || f.resJPEGThumbRes?.value,
+                  thumb: f.resJPEGThumbRes?.value || f.resJPEGMedRes?.value };
+    if (!res.med?.downloadURL) continue;
+    const cap = [dec(af.captionEnc?.value), dec(af.titleEnc?.value), dec(af.extendedDescEnc?.value)].filter(Boolean).join(' ');
+    items.push({ id: r.recordName, taken: Number(af.assetDate?.value || 0), added: Number(af.addedDate?.value || r.created?.timestamp || 0),
+      cap, url: { med: String(res.med.downloadURL).replace('${f}', 'photo.jpg'), thumb: String((res.thumb || res.med).downloadURL).replace('${f}', 'photo.jpg') } });
   }
-  LOG.push({ records: recs.length, photos: items.length });
-  if (!items.length) return null;
-  items.sort((x, y) => y.t - x.t);
-  return { url: items[0].url, count: items.length };
+  LOG.push({ records: recs.length, photos: items.length, assetKeys: [...assetKeys] });
+  items.sort((x, y) => y.added - x.added);
+  return items;
 }
 
+const imgResponse = async (url, maxAge) => {
+  const img = await fetch(url);
+  if (!img.ok) return new Response('Image fetch failed', { status: 502 });
+  return new Response(await img.arrayBuffer(), { headers: {
+    'Content-Type': img.headers.get('content-type') || 'image/jpeg',
+    'Cache-Control': `public, max-age=${maxAge}`, 'Netlify-CDN-Cache-Control': `public, s-maxage=${maxAge}`, 'Netlify-Vary': 'query' } });
+};
+
 export default async (req) => {
-  const debug = new URL(req.url).searchParams.has('debug');
+  const q = new URL(req.url).searchParams, debug = q.has('debug');
   LOG.length = 0;
   try {
-    const p = await latestPhotoUrl();
-    if (!p) return debug ? Response.json({ ok: false, why: 'no photos', LOG }) : new Response('No photos yet', { status: 404 });
-    const img = await fetch(p.url);
-    if (debug) return Response.json({ ok: img.ok, imgStatus: img.status, type: img.headers.get('content-type'), count: p.count, LOG });
-    if (!img.ok) return new Response('Image fetch failed', { status: 502 });
-    return new Response(await img.arrayBuffer(), { headers: {
-      'Content-Type': img.headers.get('content-type') || 'image/jpeg',
-      'Cache-Control': 'public, max-age=86400',
-      'Netlify-CDN-Cache-Control': 'public, s-maxage=86400',
-      'Netlify-Vary': 'query=d',
-      'X-Photo-Count': String(p.count)
-    } });
+    const items = await listPhotos();
+    if (q.has('list')) {
+      return Response.json({ photos: items.map(({ id, taken, added, cap }) => ({ id, taken, added, cap })) }, { headers: {
+        'Cache-Control': 'public, max-age=86400', 'Netlify-CDN-Cache-Control': 'public, s-maxage=86400', 'Netlify-Vary': 'query' } });
+    }
+    if (q.has('img')) {
+      const it = items.find(x => x.id === q.get('img'));
+      if (!it) return new Response('Not found', { status: 404 });
+      return imgResponse(q.get('s') === 'thumb' ? it.url.thumb : it.url.med, 31536000);
+    }
+    if (!items.length) return debug ? Response.json({ ok: false, why: 'no photos', LOG }) : new Response('No photos yet', { status: 404 });
+    if (debug) return Response.json({ ok: true, count: items.length, sample: items.slice(0, 3).map(({ id, taken, added, cap }) => ({ id, taken, added, cap })), LOG });
+    return imgResponse(items[0].url.med, 86400);
   } catch (e) {
     if (debug) return Response.json({ ok: false, error: String(e.message || e), LOG });
     return new Response(String(e.message || e), { status: 502, headers: { 'Cache-Control': 'no-store' } });
