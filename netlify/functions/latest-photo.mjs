@@ -3,7 +3,7 @@
 // New-style album links (photos.icloud.com/shared/album/<key>) are CloudKit shares read anonymously.
 const TOKEN = '04ejK5x4cKS_QvQGGRr6PKs2Q';
 const CK = 'https://ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production';
-const KEYS = ['itemType', 'resJPEGMedRes', 'resJPEGMedWidth', 'resJPEGThumbRes', 'resJPEGThumbWidth',
+const KEYS = ['itemType', 'originalCreationDate', 'caption', 'title', 'resJPEGMedRes', 'resJPEGMedWidth', 'resJPEGThumbRes', 'resJPEGThumbWidth',
   'resJPEGFullRes', 'resJPEGFullWidth', 'masterRef', 'addedDate', 'assetDate', 'isHidden', 'captionEnc', 'titleEnc', 'extendedDescEnc'];
 const LOG = [];
 
@@ -50,10 +50,10 @@ async function listPhotos() {
                   thumb: f.resJPEGThumbRes?.value || f.resJPEGMedRes?.value };
     if (!res.med?.downloadURL) continue;
     const cap = [dec(af.captionEnc?.value), dec(af.titleEnc?.value), dec(af.extendedDescEnc?.value)].filter(Boolean).join(' ');
-    items.push({ id: r.recordName, taken: Number(af.assetDate?.value || 0), added: Number(af.addedDate?.value || r.created?.timestamp || 0),
+    items.push({ id: r.recordName, taken: Number(af.assetDate?.value || f.originalCreationDate?.value || 0), added: Number(af.addedDate?.value || r.created?.timestamp || 0),
       cap, url: { med: String(res.med.downloadURL).replace('${f}', 'photo.jpg'), thumb: String((res.thumb || res.med).downloadURL).replace('${f}', 'photo.jpg') } });
   }
-  LOG.push({ records: recs.length, photos: items.length, assetKeys: [...assetKeys] });
+  LOG.push({ records: recs.length, photos: items.length, assetKeys: [...assetKeys], types: recs.map(r => r.recordType + ':' + Object.keys(r.fields || {}).filter(k => !/^res/.test(k)).join('|')) });
   items.sort((x, y) => y.added - x.added);
   return items;
 }
