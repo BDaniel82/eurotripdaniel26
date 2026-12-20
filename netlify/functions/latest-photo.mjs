@@ -38,8 +38,14 @@ async function listPhotos(full = false) {
     if (!n) break; rank += n;
   }
   if (full) {
-    const ch = (await post(`${base}/changes/zone?${q2}`, { zones: [{ zoneID: r0.zoneID, resultsLimit: 200 }] }, 'zone')).data?.zones?.[0];
-    LOG.push({ changeTypes: (ch?.records || []).map(r => r.recordType + ':' + Object.keys(r.fields || {}).filter(k => !/Res$|Enc$/.test(k)).join('|').slice(0, 200)) });
+    const posts = []; let st, other = new Set();
+    for (let k = 0; k < 30; k++) {
+      const zz = { zoneID: r0.zoneID, resultsLimit: 200 }; if (st) zz.syncToken = st;
+      const ch = (await post(`${base}/changes/zone?${q2}`, { zones: [zz] }, 'zone')).data?.zones?.[0];
+      for (const r of ch?.records || []) { if (r.recordType === 'CPLPost') posts.push({ n: r.recordName, cap: r.fields?.caption?.value, ts: r.fields?.postTimestamp?.value, by: r.created?.userRecordName?.slice(0, 10) }); else other.add(r.recordType); }
+      if (!ch?.moreComing || !ch?.syncToken) break; st = ch.syncToken;
+    }
+    LOG.push({ posts, otherChangeTypes: [...other] });
   }
   const assetByMaster = new Map();
   for (const r of recs) if (r.recordType === 'CPLAsset' && !r.deleted) {
@@ -60,6 +66,12 @@ async function listPhotos(full = false) {
       cap, url: { med: String(res.med.downloadURL).replace('${f}', 'photo.jpg'), thumb: String((res.thumb || res.med).downloadURL).replace('${f}', 'photo.jpg') } });
   }
   LOG.push({ records: recs.length, photos: items.length, types: [...new Set(recs.map(r => r.recordType))] });
+  if (full) {
+    const assets = recs.filter(r => r.recordType === 'CPLAsset');
+    const keys = new Set(); assets.forEach(a => Object.keys(a.fields || {}).forEach(k => keys.add(k)));
+    const newest = assets.slice(-3).map(a => Object.fromEntries(Object.entries(a.fields || {}).filter(([k, v]) => v.type === 'REFERENCE' || /post|capt|comment|title|desc/i.test(k)).map(([k, v]) => [k, JSON.stringify(v.value).slice(0, 160)])));
+    LOG.push({ assetKeys: [...keys].join(','), newest });
+  }
   if (full) LOG.push({ recs: recs.filter(r => !/^CPL(Asset|Master)$/.test(r.recordType)).map(r => ({ t: r.recordType, n: String(r.recordName).slice(0, 8), del: r.deleted || undefined,
     created: r.created && { ts: r.created.timestamp, by: String(r.created.userRecordName || '').slice(0, 10) },
     keys: Object.keys(r.fields || {}).join(','),
