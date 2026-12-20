@@ -15,7 +15,7 @@ async function post(url, body, label) {
   return { status: r.status, data };
 }
 
-async function listPhotos() {
+async function listPhotos(full = false) {
   const q1 = new URLSearchParams({ remapEnums: 'true', getCurrentSyncToken: 'true', sharing_url_key: TOKEN });
   const res = await post(`${CK}/public/records/resolve?${q1}`, { shortGUIDs: [{ value: TOKEN }] }, 'resolve');
   const r0 = res.data?.results?.[0];
@@ -27,7 +27,8 @@ async function listPhotos() {
   const q2 = new URLSearchParams({ remapEnums: 'true', getCurrentSyncToken: 'true', sharing_url_key: TOKEN, publicAccessAuthToken: acc.token });
   const recs = []; let sync;
   for (let i = 0; i < 25; i++) {
-    const zone = { zoneID: r0.zoneID, resultsLimit: 200, desiredKeys: KEYS };
+    const zone = { zoneID: r0.zoneID, resultsLimit: 200 };
+    if (!full) zone.desiredKeys = KEYS;
     if (sync) zone.syncToken = sync;
     const z = (await post(`${base}/changes/zone?${q2}`, { zones: [zone] }, 'zone')).data?.zones?.[0];
     if (!z || z.serverErrorCode) throw new Error(`zone: ${z?.serverErrorCode || 'no zone'}`);
@@ -53,7 +54,11 @@ async function listPhotos() {
     items.push({ id: r.recordName, taken: Number(af.assetDate?.value || f.originalCreationDate?.value || 0), added: Number(af.addedDate?.value || r.created?.timestamp || 0),
       cap, url: { med: String(res.med.downloadURL).replace('${f}', 'photo.jpg'), thumb: String((res.thumb || res.med).downloadURL).replace('${f}', 'photo.jpg') } });
   }
-  LOG.push({ records: recs.length, photos: items.length });
+  LOG.push({ records: recs.length, photos: items.length, zone: r0.zoneID });
+  if (full) LOG.push({ recs: recs.map(r => ({ t: r.recordType, n: String(r.recordName).slice(0, 8), del: r.deleted || undefined,
+    created: r.created && { ts: r.created.timestamp, by: String(r.created.userRecordName || '').slice(0, 10) },
+    keys: Object.keys(r.fields || {}).join(','),
+    small: Object.fromEntries(Object.entries(r.fields || {}).filter(([k]) => !/Res$|Enc$|Data$/.test(k)).map(([k, v]) => [k, JSON.stringify(v.value).slice(0, 120)])) })) });
   items.sort((x, y) => y.added - x.added);
   return items;
 }
@@ -70,7 +75,7 @@ export default async (req) => {
   const q = new URL(req.url).searchParams, debug = q.has('debug');
   LOG.length = 0;
   try {
-    const items = await listPhotos();
+    const items = await listPhotos(q.has('full'));
     if (q.has('list')) {
       return Response.json({ photos: items.map(({ id, taken, added, cap }) => ({ id, taken, added, cap })) }, { headers: {
         'Cache-Control': 'public, max-age=86400', 'Netlify-CDN-Cache-Control': 'public, s-maxage=86400', 'Netlify-Vary': 'query' } });
