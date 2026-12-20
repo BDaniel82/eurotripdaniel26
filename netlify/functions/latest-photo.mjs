@@ -71,6 +71,7 @@ async function listPhotos(full = false) {
     const keys = new Set(); assets.forEach(a => Object.keys(a.fields || {}).forEach(k => keys.add(k)));
     const newest = assets.slice(-3).map(a => Object.fromEntries(Object.entries(a.fields || {}).filter(([k, v]) => v.type === 'REFERENCE' || /post|capt|comment|title|desc/i.test(k)).map(([k, v]) => [k, JSON.stringify(v.value).slice(0, 160)])));
     LOG.push({ assetKeys: [...keys].join(','), newest });
+    LOG.push({ locSamples: assets.slice(-3).map(a => ({ loc: String(a.fields?.locationEnc?.value || '').slice(0, 600), locType: a.fields?.locationEnc?.type, tz: String(a.fields?.timeZoneNameEnc?.value || '').slice(0, 200) })) });
   }
   if (full) LOG.push({ recs: recs.filter(r => !/^CPL(Asset|Master)$/.test(r.recordType)).map(r => ({ t: r.recordType, n: String(r.recordName).slice(0, 8), del: r.deleted || undefined,
     created: r.created && { ts: r.created.timestamp, by: String(r.created.userRecordName || '').slice(0, 10) },
