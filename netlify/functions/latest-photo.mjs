@@ -53,7 +53,7 @@ async function listPhotos() {
     items.push({ id: r.recordName, taken: Number(af.assetDate?.value || f.originalCreationDate?.value || 0), added: Number(af.addedDate?.value || r.created?.timestamp || 0),
       cap, url: { med: String(res.med.downloadURL).replace('${f}', 'photo.jpg'), thumb: String((res.thumb || res.med).downloadURL).replace('${f}', 'photo.jpg') } });
   }
-  LOG.push({ records: recs.length, photos: items.length, assetKeys: [...assetKeys], types: recs.map(r => r.recordType + ':' + Object.keys(r.fields || {}).filter(k => !/^res/.test(k)).join('|')) });
+  LOG.push({ records: recs.length, photos: items.length });
   items.sort((x, y) => y.added - x.added);
   return items;
 }
