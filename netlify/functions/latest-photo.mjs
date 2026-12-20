@@ -1,57 +1,75 @@
-// Returns the most recently uploaded photo from the family's shared iCloud album as a small image.
-// The app requests it with ?d=<trip-local date>, so it refreshes once per day after local midnight.
+// Returns the most recently added photo from the family's shared iCloud album as a JPEG.
+// The app requests it with ?d=<trip-local date>, so the thumbnail refreshes once a day after local midnight.
+// New-style album links (photos.icloud.com/shared/album/<key>) are CloudKit shares read anonymously.
 const TOKEN = '04ejK5x4cKS_QvQGGRr6PKs2Q';
-const B62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
-const b62 = s => [...s].reduce((n, c) => n * 62 + B62.indexOf(c), 0);
-const firstHost = t => `p${String(t[0] === 'A' ? b62(t[1]) : b62(t.slice(1, 3))).padStart(2, '0')}-sharedstreams.icloud.com`;
-
+const CK = 'https://ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/production';
+const KEYS = ['itemType', 'resJPEGMedRes', 'resJPEGMedWidth', 'resJPEGThumbRes', 'resJPEGThumbWidth',
+  'resJPEGFullRes', 'resJPEGFullWidth', 'masterRef', 'addedDate', 'assetDate', 'isHidden'];
 const LOG = [];
-async function api(host, path, body, hops = 0) {
-  const r = await fetch(`https://${host}/${TOKEN}/sharedstreams/${path}`, {
-    method: 'POST', headers: { 'Content-Type': 'text/plain', 'Origin': 'https://www.icloud.com' }, body: JSON.stringify(body), redirect: 'manual'
-  });
-  LOG.push({ host, path, status: r.status, mme: r.headers.get('x-apple-mme-host') });
-  if (r.status === 330 && hops < 2) {
-    const j = await r.json().catch(() => ({}));
-    const nh = r.headers.get('x-apple-mme-host') || j['X-Apple-MMe-Host'];
-    if (nh) return api(nh, path, body, hops + 1);
-  }
-  if (!r.ok) { const t = await r.text().catch(() => ''); LOG.push({ body: t.slice(0, 300) }); throw new Error(`iCloud ${path} ${r.status}`); }
-  return { host, j: await r.json() };
+
+async function post(url, body, label) {
+  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(body) });
+  const text = await r.text();
+  let data = null; try { data = JSON.parse(text); } catch {}
+  LOG.push({ label, status: r.status, snippet: data ? undefined : text.slice(0, 200) });
+  return { status: r.status, data };
 }
 
-function pickDerivative(p) {
-  const d = Object.entries(p.derivatives || {});
-  if (!d.length) return null;
-  const poster = d.find(([k]) => k === 'PosterFrame');
-  if (p.mediaAssetType === 'video' && poster) return poster[1];
-  const imgs = d.filter(([k]) => k !== 'PosterFrame').map(([, v]) => v).sort((a, b) => +a.width - +b.width);
-  return imgs.find(v => +v.width >= 480) || imgs[imgs.length - 1] || (poster && poster[1]);
+async function latestPhotoUrl() {
+  const q1 = new URLSearchParams({ remapEnums: 'true', getCurrentSyncToken: 'true', sharing_url_key: TOKEN });
+  const res = await post(`${CK}/public/records/resolve?${q1}`, { shortGUIDs: [{ value: TOKEN }] }, 'resolve');
+  const r0 = res.data?.results?.[0];
+  if (res.status !== 200 || !r0 || r0.serverErrorCode) throw new Error(`resolve: ${r0?.serverErrorCode || res.status}`);
+  const acc = r0.anonymousPublicAccess;
+  LOG.push({ requireLogin: !!r0.requireAppleLogin, hasToken: !!acc?.token, partition: acc?.databasePartition });
+  if (r0.requireAppleLogin || !acc?.token || !acc?.databasePartition) throw new Error('album not public');
+  const base = `${String(acc.databasePartition).replace(/\/$/, '')}/database/1/com.apple.photos.cloud/production/shared`;
+  const q2 = new URLSearchParams({ remapEnums: 'true', getCurrentSyncToken: 'true', sharing_url_key: TOKEN, publicAccessAuthToken: acc.token });
+  const recs = []; let sync;
+  for (let i = 0; i < 25; i++) {
+    const zone = { zoneID: r0.zoneID, resultsLimit: 200, desiredKeys: KEYS };
+    if (sync) zone.syncToken = sync;
+    const z = (await post(`${base}/changes/zone?${q2}`, { zones: [zone] }, 'zone')).data?.zones?.[0];
+    if (!z || z.serverErrorCode) throw new Error(`zone: ${z?.serverErrorCode || 'no zone'}`);
+    recs.push(...(z.records || []));
+    if (!z.moreComing || !z.syncToken) break;
+    sync = z.syncToken;
+  }
+  const assetByMaster = new Map();
+  for (const r of recs) if (r.recordType === 'CPLAsset' && !r.deleted) {
+    const m = r.fields?.masterRef?.value?.recordName; if (m) assetByMaster.set(m, r);
+  }
+  const items = [];
+  for (const r of recs) {
+    if (r.recordType !== 'CPLMaster' || r.deleted) continue;
+    const f = r.fields || {}, a = assetByMaster.get(r.recordName)?.fields || {};
+    if (a.isHidden?.value) continue;
+    const res = f.resJPEGMedRes?.value || f.resJPEGThumbRes?.value || f.resJPEGFullRes?.value;
+    if (!res?.downloadURL) continue;
+    const t = Number(a.addedDate?.value || a.assetDate?.value || r.created?.timestamp || 0);
+    items.push({ t, url: String(res.downloadURL).replace('${f}', 'photo.jpg') });
+  }
+  LOG.push({ records: recs.length, photos: items.length });
+  if (!items.length) return null;
+  items.sort((x, y) => y.t - x.t);
+  return { url: items[0].url, count: items.length };
 }
 
 export default async (req) => {
   const debug = new URL(req.url).searchParams.has('debug');
   LOG.length = 0;
   try {
-    const s = await api(firstHost(TOKEN), 'webstream', { streamCtag: null });
-    const photos = (s.j.photos || []).slice().sort((a, b) =>
-      Date.parse(b.batchDateCreated || b.dateCreated) - Date.parse(a.batchDateCreated || a.dateCreated));
-    LOG.push({ photos: photos.length, keys: Object.keys(s.j).slice(0, 12) });
-    if (!photos.length) return debug ? Response.json({ ok: false, why: 'no photos', LOG }) : new Response('No photos yet', { status: 404 });
-    const p = photos[0], der = pickDerivative(p);
-    if (!der) return new Response('No image', { status: 404 });
-    const u = await api(s.host, 'webasseturls', { photoGuids: [p.photoGuid] });
-    const it = (u.j.items || {})[der.checksum];
-    if (!it) return new Response('No asset URL', { status: 502 });
-    const img = await fetch(`https://${it.url_location}${it.url_path}`);
-    if (debug) return Response.json({ ok: img.ok, imgStatus: img.status, type: img.headers.get('content-type'), LOG });
+    const p = await latestPhotoUrl();
+    if (!p) return debug ? Response.json({ ok: false, why: 'no photos', LOG }) : new Response('No photos yet', { status: 404 });
+    const img = await fetch(p.url);
+    if (debug) return Response.json({ ok: img.ok, imgStatus: img.status, type: img.headers.get('content-type'), count: p.count, LOG });
     if (!img.ok) return new Response('Image fetch failed', { status: 502 });
     return new Response(await img.arrayBuffer(), { headers: {
       'Content-Type': img.headers.get('content-type') || 'image/jpeg',
       'Cache-Control': 'public, max-age=86400',
       'Netlify-CDN-Cache-Control': 'public, s-maxage=86400',
       'Netlify-Vary': 'query=d',
-      'X-Photo-Count': String(photos.length)
+      'X-Photo-Count': String(p.count)
     } });
   } catch (e) {
     if (debug) return Response.json({ ok: false, error: String(e.message || e), LOG });
