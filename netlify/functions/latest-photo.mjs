@@ -11,11 +11,15 @@ const CK = 'https://ckdatabasews.icloud.com/database/1/com.apple.photos.cloud/pr
 const FLAG_KM = 2;
 const LOG = [];
 
+// Only the fields we use: without this Apple sends ~70 per photo and big albums time out
+const KEYS = ['resJPEGMedRes', 'resJPEGFullRes', 'resJPEGThumbRes', 'originalCreationDate', 'masterRef', 'assetDate', 'addedDate', 'isHidden', 'locationEnc'];
+
 async function post(url, body, label) {
-  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(body) });
+  const t0 = Date.now();
+  const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: JSON.stringify(body), signal: AbortSignal.timeout(8000) });
   const text = await r.text();
   let data = null; try { data = JSON.parse(text); } catch {}
-  LOG.push({ label, status: r.status });
+  LOG.push({ label, status: r.status, ms: Date.now() - t0, kb: Math.round(text.length / 1024) });
   return { status: r.status, data };
 }
 
@@ -95,16 +99,21 @@ async function listPhotos(full = false) {
   if (r0.requireAppleLogin || !acc?.token || !acc?.databasePartition) throw new Error('album not public');
   const base = `${String(acc.databasePartition).replace(/\/$/, '')}/database/1/com.apple.photos.cloud/production/shared`;
   const qurl = `${base}/records/query?${new URLSearchParams({ remapEnums: 'true', sharing_url_key: TOKEN, publicAccessAuthToken: acc.token })}`;
-  const recs = []; let rank = 0;
-  for (let page = 0; page < 60; page++) {
+  const recs = [], seen = new Set();
+  const page = async rank => {
     const d = (await post(qurl, { query: { recordType: 'CPLAssetAndMasterByAssetDateWithoutHiddenOrDeleted', filterBy: [
       { fieldName: 'startRank', comparator: 'EQUALS', fieldValue: { type: 'INT64', value: rank } },
       { fieldName: 'direction', comparator: 'EQUALS', fieldValue: { type: 'STRING', value: 'ASCENDING' } }] },
-      resultsLimit: 100, zoneID: r0.zoneID }, 'query')).data;
+      resultsLimit: 200, desiredKeys: KEYS, zoneID: r0.zoneID }, 'query')).data;
     if (!d || d.serverErrorCode) throw new Error(`query: ${d?.serverErrorCode || 'no data'}`);
-    const pr = d.records || []; recs.push(...pr);
-    const n = pr.filter(r => r.recordType === 'CPLAsset').length;
-    if (!n) break; rank += n;
+    return d.records || [];
+  };
+  const add = rs => { for (const r of rs) { const k = r.recordType + r.recordName; if (!seen.has(k)) { seen.add(k); recs.push(r); } } return rs.filter(r => r.recordType === 'CPLAsset').length; };
+  // First page tells us the page size; the rest are fetched side by side
+  const size = add(await page(0));
+  for (let k = 1, done = !size; !done && k < 60; k += 5) {
+    const got = await Promise.all([0, 1, 2, 3, 4].map(x => page((k + x) * size)));
+    for (const rs of got) if (add(rs) < size) done = true;
   }
   const masters = new Map(recs.filter(r => r.recordType === 'CPLMaster').map(r => [r.recordName, r]));
   const items = []; let locSample = null;
