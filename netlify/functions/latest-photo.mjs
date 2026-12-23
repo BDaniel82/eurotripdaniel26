@@ -109,11 +109,17 @@ async function listPhotos(full = false) {
     return d.records || [];
   };
   const add = rs => { for (const r of rs) { const k = r.recordType + r.recordName; if (!seen.has(k)) { seen.add(k); recs.push(r); } } return rs.filter(r => r.recordType === 'CPLAsset').length; };
-  // First page tells us the page size; the rest are fetched side by side
+  // Pages normally hold 100 photos, so the first three are asked for together. If a page turns out
+  // to be another size, those guesses are ignored and the rest is read at the real size.
+  const STEP = 100, early = [1, 2].map(k => page(k * STEP).catch(e => e));
   const size = add(await page(0));
-  for (let k = 1, done = !size; !done && k < 60; k += 5) {
-    const got = await Promise.all([0, 1, 2, 3, 4].map(x => page((k + x) * size)));
-    for (const rs of got) if (add(rs) < size) done = true;
+  let done = !size, k = 1;
+  if (size === STEP) {
+    for (const rs of await Promise.all(early)) { if (rs instanceof Error) throw rs; if (add(rs) < size) done = true; }
+    k = 3;
+  }
+  for (; !done && k < 60; k += 3) {
+    for (const rs of await Promise.all([0, 1, 2].map(x => page((k + x) * size)))) if (add(rs) < size) done = true;
   }
   const masters = new Map(recs.filter(r => r.recordType === 'CPLMaster').map(r => [r.recordName, r]));
   const items = []; let locSample = null;
@@ -138,13 +144,41 @@ async function listPhotos(full = false) {
   return items;
 }
 
-const imgResponse = async (url, maxAge) => {
-  const img = await fetch(url);
-  if (!img.ok) return new Response('Image fetch failed', { status: 502 });
+// Reading the album is slow, so one read is shared: in memory while this instance is warm, and through
+// Netlify's cache (?index=1) between instances. Showing a photo never needs its own album read.
+let MEM = null, BUSY = null;
+const FRESH = 2 * 60e3, OK_FOR_IMG = 20 * 60e3;
+function album(maxAge, full) {
+  if (!full && MEM && Date.now() - MEM.at < maxAge) return Promise.resolve(MEM.items);
+  if (!full && BUSY) return BUSY;
+  const p = listPhotos(full).then(items => { MEM = { at: Date.now(), items }; return items; });
+  if (full) return p;
+  BUSY = p.finally(() => { BUSY = null; });
+  return BUSY;
+}
+async function index(req) {
+  if (MEM && Date.now() - MEM.at < OK_FOR_IMG) return MEM.items;
+  const t0 = Date.now();
+  try {
+    const r = await fetch(new URL('/api/latest-photo?index=1', req.url), { signal: AbortSignal.timeout(9000) });
+    if (r.ok) return (await r.json()).items;
+  } catch {}
+  if (Date.now() - t0 > 3000) throw new Error('album is slow, try again');
+  return album(OK_FOR_IMG);
+}
+const pickImg = async (url, maxAge) => {
+  const img = await fetch(url, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+  if (!img || !img.ok) return null;
   return new Response(await img.arrayBuffer(), { headers: {
     'Content-Type': img.headers.get('content-type') || 'image/jpeg',
-    'Cache-Control': `public, max-age=${maxAge}`, 'Netlify-CDN-Cache-Control': `public, s-maxage=${maxAge}`, 'Netlify-Vary': 'query' } });
+    'Cache-Control': `public, max-age=${maxAge}`, 'Netlify-CDN-Cache-Control': `public, durable, s-maxage=${maxAge}`, 'Netlify-Vary': 'query' } });
 };
+// If a photo is newer than the shared read, or its link has expired, read the album afresh once
+async function photo(req, find, size, maxAge) {
+  const go = async items => { const it = find(items); return it ? pickImg(it.url[size], maxAge) : null; };
+  const none = () => new Response('Photo not available', { status: 502, headers: { 'Cache-Control': 'no-store' } });
+  return (await go(await index(req))) || (await go(await album(0))) || none();
+}
 const localTime = (t, di) => { const tz = PS.tz[di] || 'Europe/London';
   return new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(t); };
 
@@ -152,10 +186,17 @@ export default async (req) => {
   const q = new URL(req.url).searchParams, debug = q.has('debug');
   LOG.length = 0;
   try {
-    const items = await listPhotos(q.has('full'));
+    if (q.has('img')) return await photo(req, a => a.find(x => x.id === q.get('img')), q.get('s') === 'thumb' ? 'thumb' : 'med', 31536000);
+    if (q.has('index')) {
+      const items = (await album(FRESH)).map(({ id, added, url }) => ({ id, added, url }));
+      return Response.json({ items }, { headers: { 'Cache-Control': 'no-store',
+        'Netlify-CDN-Cache-Control': 'public, durable, s-maxage=900, stale-while-revalidate=1800', 'Netlify-Vary': 'query' } });
+    }
+    if (!debug && !q.has('list') && !q.has('flags')) return await photo(req, a => a[0], 'med', 86400);
+    const items = await album(debug ? 0 : FRESH, q.has('full'));
     if (q.has('list')) {
       return Response.json({ photos: items.map(({ id, taken, added, stop, how }) => ({ id, taken, added, stop, how })) }, { headers: {
-        'Cache-Control': 'public, max-age=86400', 'Netlify-CDN-Cache-Control': 'public, s-maxage=86400', 'Netlify-Vary': 'query' } });
+        'Cache-Control': 'public, max-age=86400', 'Netlify-CDN-Cache-Control': 'public, durable, s-maxage=86400', 'Netlify-Vary': 'query' } });
     }
     if (q.has('flags')) {
       const fl = items.filter(i => i.how === 'flag').sort((a, b) => a.taken - b.taken).map(i => {
@@ -165,17 +206,9 @@ export default async (req) => {
       });
       return Response.json({ flagged: fl, total: items.length }, { headers: { 'Cache-Control': 'no-store' } });
     }
-    if (q.has('img')) {
-      const it = items.find(x => x.id === q.get('img'));
-      if (!it) return new Response('Not found', { status: 404 });
-      return imgResponse(q.get('s') === 'thumb' ? it.url.thumb : it.url.med, 31536000);
-    }
-    if (!items.length) return debug ? Response.json({ ok: false, why: 'no photos', LOG }) : new Response('No photos yet', { status: 404 });
-    if (debug) {
-      const hows = {}; items.forEach(i => { hows[i.how] = (hows[i.how] || 0) + 1; });
-      return Response.json({ ok: true, count: items.length, hows, LOG });
-    }
-    return imgResponse(items[0].url.med, 86400);
+    if (!items.length) return Response.json({ ok: false, why: 'no photos', LOG });
+    const hows = {}; items.forEach(i => { hows[i.how] = (hows[i.how] || 0) + 1; });
+    return Response.json({ ok: true, count: items.length, hows, LOG }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (e) {
     if (debug) return Response.json({ ok: false, error: String(e.message || e), LOG });
     return new Response(String(e.message || e), { status: 502, headers: { 'Cache-Control': 'no-store' } });
