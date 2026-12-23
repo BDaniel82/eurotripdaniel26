@@ -147,24 +147,27 @@ async function listPhotos(full = false) {
 // Reading the album is slow, so one read is shared: in memory while this instance is warm, and through
 // Netlify's cache (?index=1) between instances. Showing a photo never needs its own album read.
 let MEM = null, BUSY = null;
-const FRESH = 2 * 60e3, OK_FOR_IMG = 20 * 60e3;
+const FRESH = 2 * 60e3;
+// Apple's photo links carry an expiry (e=, seconds). Only reuse a read while its links still work.
+const linkLife = items => { let e = Infinity; for (const i of items) for (const u of [i.url.med, i.url.thumb]) { const m = /[?&]e=(\d{10})\b/.exec(u); if (m) e = Math.min(e, m[1] * 1000); }
+  return Math.max(0, Math.min(e === Infinity ? 300e3 : e - Date.now() - 60e3, 1200e3)); };
 function album(maxAge, full) {
   if (!full && MEM && Date.now() - MEM.at < maxAge) return Promise.resolve(MEM.items);
   if (!full && BUSY) return BUSY;
-  const p = listPhotos(full).then(items => { MEM = { at: Date.now(), items }; return items; });
+  const p = listPhotos(full).then(items => { MEM = { at: Date.now(), until: Date.now() + linkLife(items), items }; return items; });
   if (full) return p;
   BUSY = p.finally(() => { BUSY = null; });
   return BUSY;
 }
 async function index(req) {
-  if (MEM && Date.now() - MEM.at < OK_FOR_IMG) return MEM.items;
+  if (MEM && Date.now() < MEM.until) return MEM.items;
   const t0 = Date.now();
   try {
     const r = await fetch(new URL('/api/latest-photo?index=1', req.url), { signal: AbortSignal.timeout(9000) });
     if (r.ok) return (await r.json()).items;
   } catch {}
   if (Date.now() - t0 > 3000) throw new Error('album is slow, try again');
-  return album(OK_FOR_IMG);
+  return album(FRESH);
 }
 const pickImg = async (url, maxAge) => {
   const img = await fetch(url, { signal: AbortSignal.timeout(8000) }).catch(() => null);
@@ -177,7 +180,7 @@ const pickImg = async (url, maxAge) => {
 async function photo(req, find, size, maxAge) {
   const go = async items => { const it = find(items); return it ? pickImg(it.url[size], maxAge) : null; };
   const none = () => new Response('Photo not available', { status: 502, headers: { 'Cache-Control': 'no-store' } });
-  return (await go(await index(req))) || (await go(await album(0))) || none();
+  return (await go(await index(req))) || (await go(await album(20e3))) || none();
 }
 const localTime = (t, di) => { const tz = PS.tz[di] || 'Europe/London';
   return new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(t); };
@@ -189,8 +192,9 @@ export default async (req) => {
     if (q.has('img')) return await photo(req, a => a.find(x => x.id === q.get('img')), q.get('s') === 'thumb' ? 'thumb' : 'med', 31536000);
     if (q.has('index')) {
       const items = (await album(FRESH)).map(({ id, added, url }) => ({ id, added, url }));
+      const life = Math.floor(linkLife(items) / 1000);
       return Response.json({ items }, { headers: { 'Cache-Control': 'no-store',
-        'Netlify-CDN-Cache-Control': 'public, durable, s-maxage=900, stale-while-revalidate=1800', 'Netlify-Vary': 'query' } });
+        'Netlify-CDN-Cache-Control': life > 30 ? `public, durable, s-maxage=${life}` : 'no-store', 'Netlify-Vary': 'query' } });
     }
     if (!debug && !q.has('list') && !q.has('flags')) return await photo(req, a => a[0], 'med', 86400);
     const items = await album(debug ? 0 : FRESH, q.has('full'));
