@@ -676,7 +676,8 @@ const DAYS=[
  {t:'13:10',h:'Tower Bridge glass floor',s:'b',c:'§17',m:'Tower Bridge, London',mo:'w',tips:['Finish at the Victorian engine rooms on the south side.'],k:'Stand on the glass floor 138 feet above the river.'},
  {t:'14:05',h:'Walk along the South Bank to the Globe (~25 min)',m:'Shakespeare’s Globe, 21 New Globe Walk, London',mo:'w',n:'Tight — grab a taxi if you’re running late.'},
  {t:'14:30',h:'Shakespeare’s Globe tour',s:'b',c:'Order §13',m:'Shakespeare’s Globe, 21 New Globe Walk, London',mo:'w'},
- {t:'15:35',h:'Walk over London Bridge to Sky Garden (~20 min)',m:'Sky Garden, 20 Fenchurch Street, London',mo:'w'},
+ {t:'15:35',h:'Borough Market',m:'Borough Market, London',mo:'w',n:'Added on the day: a wander through the market on the way from the Globe to Sky Garden.'},
+ {t:'16:45',h:'Walk over London Bridge to Sky Garden (~20 min)',m:'Sky Garden, 20 Fenchurch Street, London',mo:'w'},
  {t:'17:00',h:'Sky Garden',s:'b',c:'Order §19',m:'Sky Garden, 20 Fenchurch Street, London',mo:'w',n:'Booked for 5:00pm, all four of us. City lights after dark. Arrive on time (you may queue); 1 hour inside; airport-style security, no large bags. Photo ID needed for Bryan and Ellen (everyone 16+). Booked in Ellen’s name; the e-tickets are in the Tickets tab. No suitcases, spray bottles or alcohol. The café and bars are cashless.'},
  {t:'17:30',h:'Leadenhall Market, then dinner',m:'Leadenhall Market, London',mo:'w',n:'5 min from Sky Garden — the Diagon Alley filming spot. Pack tonight for Manchester.'}
 ]},
@@ -995,7 +996,7 @@ function phOpen(key){const a=photoMap()[key];if(!a)return;const [di,ii]=key.spli
  document.body.appendChild(o);document.body.style.overflow='hidden';const close=()=>{o.remove();document.body.style.overflow=''};o.querySelector('.phx').onclick=close;o.addEventListener('click',e=>{if(e.target===o)close()});
  document.addEventListener('keydown',function k(e){if(e.key==='Escape'){close();document.removeEventListener('keydown',k)}})}
 document.addEventListener('click',e=>{const b=e.target.closest('.phb');if(b){e.preventDefault();e.stopPropagation();phOpen(b.dataset.ph)}},true);
-const PHV='8';
+const PHV='9';
 let phTry=0;function phLoad(){if(!PHOTO_LIVE)return;const d=photoKey(),k=d+'|'+PHV;if(PHL&&PHL.k===k)return;fetch('/api/latest-photo?list=1&d='+d+'&v='+PHV).then(r=>r.ok?r.json():null).then(j=>{if(!j||!j.photos)throw 0;phTry=0;PHL={k,photos:j.photos};store.set('trip-phl',PHL);PHM=null;const v=$('#v-days');if(v&&!v.hidden)vDays()}).catch(()=>{if(navigator.onLine!==false&&phTry<3)setTimeout(phLoad,[8,20,60][phTry++]*1000)})}
 setTimeout(phLoad,800);
 document.addEventListener('load',e=>{const t=e.target;if(t.classList&&t.classList.contains('phimg')){t.classList.add('ok');store.set('trip-phk',t.dataset.k)}},true);
